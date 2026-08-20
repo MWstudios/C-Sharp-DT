@@ -13,22 +13,21 @@ public enum PtLineLocation { Left, Right, OnLine }
 public enum RefinementCriterion { SmallestAngle, LargestArea }
 public struct Box
 {
-    public Vector2 min, max;
+    public Vector2 min = new(double.MaxValue), max = new(double.MinValue);
+    public Box() { }
     public void EnvelopPoint(Vector2 p) => EnvelopPoint(p.X, p.Y);
     public void EnvelopPoint(double x, double y)
     {
         min.X = Math.Min(x, min.X); max.X = Math.Max(x, max.X);
         min.Y = Math.Min(y, min.Y); max.Y = Math.Max(y, max.Y);
     }
-    public static Box EnvelopBox(Span<Vector2> vertices)
+    public void EnvelopPoints(Span<Vector2> vertices)
     {
-        Box box = new() { min = new(double.PositiveInfinity), max = new(double.NegativeInfinity) };
-        for (int i = 0; i < vertices.Length; i++) box.EnvelopPoint(vertices[i]); return box;
+        for (int i = 0; i < vertices.Length; i++) EnvelopPoint(vertices[i]);
     }
-    public static Box EnvelopBox(IEnumerable<Vector2> vertices)
+    public void EnvelopPoints(IEnumerable<Vector2> vertices)
     {
-        Box box = new() { min = new(double.PositiveInfinity), max = new(double.NegativeInfinity) };
-        foreach (var v in vertices) box.EnvelopPoint(v); return box;
+        foreach (var v in vertices) EnvelopPoint(v);
     }
 }
 [DebuggerDisplay("{iV1} {iV2}")]

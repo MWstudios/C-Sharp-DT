@@ -1,11 +1,69 @@
 ﻿using System;
-using System.Linq;
-using System.Diagnostics;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Linq;
+using System.Windows.Forms.VisualStyles;
+using static System.Runtime.InteropServices.JavaScript.JSType;
 
 namespace CDT;
 public class CDT
 {
+    public interface ICallbackHandler
+    {
+        /// <summary>What type of vertex is added to the triangulation</summary>
+        public enum AddVertexType
+        {
+            /// <summary>Original vertex from user input</summary>
+            UserInput,
+            /// <summary>During conforming triangulation edge mid-point is added</summary>
+            FixedEdgeMidpoint,
+            /// <summary>Resolving fixed/constraint edges' intersection</summary>
+            FixedEdgesIntersection
+        }
+        /// <summary>What type of triangle change happened</summary>
+        public enum TriangleChangeType
+        {
+            /// <summary>new triangle added to the triangulation</summary>
+            AddedNew,
+            /// <summary>existing triangle was modified</summary>
+            ModifiedExisting
+        }
+        /// <summary>alled when super-triangle is added.
+        /// <br/>1. Added three new vertices with indices 0, 1, 2
+        /// <br/>2. Added one a new triangle with an index 0</summary>
+        public void OnAddSuperTriangle();
+        /// <summary>Called when inserted vertex is inside a triangle.
+        /// The triangle is split in three: original trianlge is re-purposed and two
+        /// new triangles are added</summary>
+        /// <param name="iRespurposedTri">index of original triangle containing the point that will be modified(re-purposed)</param>
+        /// <param name="iNewTri1">index of first added new triangle</param>
+        /// <param name="iNewTri2">index of second added new triangle</param>
+        public void OnInsertVertexInsideTriangle(int iRespurposedTri, int iNewTri1, int iNewTri2);
+        /// <summary>Called when inserted vertex is on an edge.
+        /// Two triangles sharing an edge are split in four:original triangles are
+        /// re - purposed and two new triangles are added.</summary>
+        /// <param name="iRepurposedTri1">index of first original triangle sharing an edge that will be modified(re-purposed)</param>
+        /// <param name="iRepurposedTri2">index of second original triangle sharing an edge that will be modified(re-purposed)</param>
+        /// <param name="iNewTri1">index of first added new triangle</param>
+        /// <param name="iNewTri2">index of second added new triangle</param>
+        public void OnInsertVertexOnEdge(int iRepurposedTri1, int iRepurposedTri2, int iNewTri1, int iNewTri2);
+        /// <summary>Called just before an edge between tro triangles is flipped</summary>
+        /// <param name="iT">index of the first triangle sharing an edge</param>
+        /// <param name="iTopo">index of the second triangle sharing an edge</param>
+        public void OnFlipEdge(int iT, int iTopo);
+        /// <summary>Called at the start of adding new vertex to the triangulation</summary>
+        /// <param name="iV">index of the vertex</param>
+        /// <param name="vertexType">what type of vertex is being added</param>
+        public void OnAddVertexStart(int iV, AddVertexType vertexType);
+        /// <summary>Called at the start of adding a constraint edge to the triangulation</summary>
+        /// <param name="edge">edge constraint that is added/enforced</param>
+        public void OnAddEdgeStart(Edge edge);
+        /// <summary>Called when inserting a constraint edge causes polygon containing triangles to be re-triangulated</summary>
+        /// <param name="tris">triangles in the polygon that will be re-triangulated and triangles re-purposed</param>
+        public void OnReTriangulatePolygon(IEnumerable<int> tris);
+        /// <summary>ells whether the user wants to abort the triangulation at the earliest opportunity</summary>
+        public bool IsAbortCalculation() => false;
+    }
     const int noNeighbor = int.MaxValue;
     const int invalidIndex = int.MaxValue;
     public List<Vector2> vertices = new(); public List<Triangle> triangles = new(); public HashSet<Edge> fixedEdges = new();
@@ -84,43 +142,85 @@ public class CDT
     {
         if (IsFinalized()) throw new ArgumentException("Triangulation was finalized with 'erase...' method. Inserting new vertices is not possible");
         bool isFirstTime = this.vertices.Count == 0;
-        double max = double.PositiveInfinity;
-        Box box = new() { min = new(max, max), max = new(max - max, -max) };
-        if (this.vertices.Count == 0) { box = Box.EnvelopBox(vertices); AddSuperTriangle(box); }
+        int nNewVertices = vertices.Length;
+        int exactCapacityTriangles = triangles.Count + 2 * nNewVertices;
+        int exactCapacityVertices = vertices.Length + nNewVertices;
+        if (isFirstTime) { exactCapacityTriangles++; exactCapacityVertices += 3; }
+        int capacityTriangles = exactCapacityTriangles, capacityVertices = exactCapacityVertices;
+        int overAllocationVerticesThreshold = 1000;
+        double overAllocationFactor = 1.1;
+        bool isOverPreAllocated = intersectingEdgesStrategy == IntersectingConstraintEdges.TryResolve && nNewVertices >= overAllocationVerticesThreshold;
+        if (isOverPreAllocated)
+        {
+            capacityTriangles = (int)(capacityTriangles * overAllocationFactor);
+            capacityVertices *= (int)(capacityVertices * overAllocationFactor);
+        }
+        triangles.EnsureCapacity(capacityTriangles);
+        this.vertices.EnsureCapacity(capacityVertices);
+        vertTris.EnsureCapacity(capacityVertices);
+        Box box = new();
+        if (isFirstTime)
+        {
+            box.EnvelopPoints(vertices);
+            AddSuperTriangle(box);
+        }
         TryInitNearestPointLocator();
-        int nExistingVerts = this.vertices.Count, nVerts = nExistingVerts + vertices.Length;
-        triangles.EnsureCapacity(triangles.Count + 2 * nVerts);
-        this.vertices.EnsureCapacity(nVerts); vertTris.EnsureCapacity(nVerts);
+        int nExistingVerts = this.vertices.Count;
         foreach (var it in vertices) AddNewVertex(it, noNeighbor);
         switch (vertexInsertionOrder)
         {
             case VertexInsertionOrder.AsProvided: InsertVertices_AsProvided(nExistingVerts); break;
             case VertexInsertionOrder.Auto:
-                if (isFirstTime) InsertVertices_KDTreeBFS(nExistingVerts, box.min, box.max);
+                if (isFirstTime) InsertVertices_KDTreeBFS(nExistingVerts, box);
                 else InsertVertices_Randomized(nExistingVerts); break;
             default: break;
         }
+#if CDT_ENABLE_CALLBACK_HANDLER
+        Debug.Assert(callbackHandler == null || callbackHandler.IsAbortCalculation() || (vertices.Length == exactCapacityVertices));
+        Debug.Assert(callbackHandler == null || callbackHandler.IsAbortCalculation() || (triangles.Count == exactCapacityTriangles));
+#endif
     }
     public void InsertVertices(ICollection<Vector2> vertices)
     {
         if (IsFinalized()) throw new ArgumentException("Triangulation was finalized with 'erase...' method. Inserting new vertices is not possible");
         bool isFirstTime = this.vertices.Count == 0;
-        double max = double.PositiveInfinity;
-        Box box = new() { min = new(max, max), max = new(max - max, -max) };
-        if (this.vertices.Count == 0) { box = Box.EnvelopBox(vertices); AddSuperTriangle(box); }
+        int nNewVertices = vertices.Count;
+        int exactCapacityTriangles = triangles.Count + 2 * nNewVertices;
+        int exactCapacityVertices = vertices.Count + nNewVertices;
+        if (isFirstTime) { exactCapacityTriangles++; exactCapacityVertices += 3; }
+        int capacityTriangles = exactCapacityTriangles, capacityVertices = exactCapacityVertices;
+        int overAllocationVerticesThreshold = 1000;
+        double overAllocationFactor = 1.1;
+        bool isOverPreAllocated = intersectingEdgesStrategy == IntersectingConstraintEdges.TryResolve && nNewVertices >= overAllocationVerticesThreshold;
+        if (isOverPreAllocated)
+        {
+            capacityTriangles = (int)(capacityTriangles * overAllocationFactor);
+            capacityVertices *= (int)(capacityVertices * overAllocationFactor);
+        }
+        triangles.EnsureCapacity(capacityTriangles);
+        this.vertices.EnsureCapacity(capacityVertices);
+        vertTris.EnsureCapacity(capacityVertices);
+        Box box = new();
+        if (isFirstTime)
+        {
+            box.EnvelopPoints(vertices);
+            AddSuperTriangle(box);
+        }
         TryInitNearestPointLocator();
-        int nExistingVerts = this.vertices.Count, nVerts = nExistingVerts + vertices.Count;
-        triangles.EnsureCapacity(triangles.Count + 2 * nVerts);
-        this.vertices.EnsureCapacity(nVerts); vertTris.EnsureCapacity(nVerts);
+        int nExistingVerts = this.vertices.Count;
         foreach (var it in vertices) AddNewVertex(it, noNeighbor);
         switch (vertexInsertionOrder)
         {
             case VertexInsertionOrder.AsProvided: InsertVertices_AsProvided(nExistingVerts); break;
             case VertexInsertionOrder.Auto:
-                if (isFirstTime) InsertVertices_KDTreeBFS(nExistingVerts, box.min, box.max);
+                if (isFirstTime) InsertVertices_KDTreeBFS(nExistingVerts, box);
                 else InsertVertices_Randomized(nExistingVerts); break;
             default: break;
         }
+#if CDT_ENABLE_CALLBACK_HANDLER
+        Debug.Assert(callbackHandler == null || callbackHandler.IsAbortCalculation() || (vertices.Length == exactCapacityVertices));
+        Debug.Assert(callbackHandler == null || callbackHandler.IsAbortCalculation() || (triangles.Count == exactCapacityTriangles));
+#endif
     }
     public void InsertEdges(Span<Edge> edges)
     {
@@ -131,7 +231,6 @@ public class CDT
             Edge edge = new(edges[i].iV1 + nTargetVerts, edges[i].iV2 + nTargetVerts);
             InsertEdge(edge, edge, remaining, tppIterations);
         }
-        EraseDummies();
     }
     public void InsertEdges(IEnumerable<Edge> edges)
     {
@@ -139,10 +238,12 @@ public class CDT
         List<TriangulatePseudoPolygonTask> tppIterations = new(); List<Edge> remaining = new();
         foreach (var i in edges)
         {
+#if CDT_ENABLE_CALLBACK_HANDLER
+            if (callbackHandler != null && callbackHandler.IsAbortCalculation()) return;
+#endif
             Edge edge = new(i.iV1 + nTargetVerts, i.iV2 + nTargetVerts);
             InsertEdge(edge, edge, remaining, tppIterations);
         }
-        EraseDummies();
     }
     public void ConformToEdges(Span<Edge> edges)
     {
@@ -151,6 +252,9 @@ public class CDT
         TryInitNearestPointLocator();
         for (int i = 0; i < edges.Length; i++)
         {
+#if CDT_ENABLE_CALLBACK_HANDLER
+            if (callbackHandler != null && callbackHandler.IsAbortCalculation()) return;
+#endif
             Edge edge = new(edges[i].iV1 + nTargetVerts, edges[i].iV2 + nTargetVerts);
             ConformToEdge(edge, new() { edge }, 0, remaining);
         }
@@ -312,13 +416,18 @@ public class CDT
     /// <param name="iTopo">second triangle</param>
     public void FlipEdge(int iT, int iTopo)
     {
+#if CDT_ENABLE_CALLBACK_HANDLER
+        callbackHandler?.OnFlipEdge(iT, iTopo);
+#endif
         Triangle t = triangles[iT], tOpo = triangles[iTopo];
         int i = Triangle.OpposedVertexIndex(t.neighbors, iTopo);
         int v1 = t.vertices[i], v2 = t.vertices[Triangle.CCW(i)], n1 = t.neighbors[i], n3 = t.neighbors[Triangle.CW(i)];
         i = Triangle.OpposedVertexIndex(tOpo.neighbors, iT);
         int v3 = tOpo.vertices[i], v4 = tOpo.vertices[Triangle.CCW(i)], n4 = tOpo.neighbors[i], n2 = tOpo.neighbors[Triangle.CW(i)];
-        triangles[iT] = new() { vertices = new[] { v4, v1, v3 }, neighbors = new[] { n3, iTopo, n4 } };
-        triangles[iTopo] = new() { vertices = new[] { v2, v3, v1 }, neighbors = new[] { n2, iT, n1 } };
+        int[] v = triangles[iT].vertices; v[0] = v4; v[1] = v1; v[2] = v3;
+        v = triangles[iT].neighbors; v[0] = n3; v[1] = iTopo; v[2] = n4;
+        v = triangles[iTopo].vertices; v[0] = v2; v[1] = v3; v[2] = v1;
+        v = triangles[iTopo].neighbors; v[0] = n2; v[1] = iT; v[2] = n1;
         ChangeNeighbor(n1, iT, iTopo); ChangeNeighbor(n4, iTopo, iT);
         if (!IsFinalized()) { SetAdjancentTriangle(v4, iT); SetAdjancentTriangle(v2, iTopo); }
     }
@@ -340,8 +449,13 @@ public class CDT
      */
     public void FlipEdge(int iT, int iTopo, int v1, int v2, int v3, int v4, int n1, int n2, int n3, int n4)
     {
-        triangles[iT] = new() { vertices = new[] { v4, v1, v3 }, neighbors = new[] { n3, iTopo, n4 } };
-        triangles[iTopo] = new() { vertices = new[] { v2, v3, v1 }, neighbors = new[] { n2, iT, n1 } };
+#if CDT_ENABLE_CALLBACK_HANDLER
+        callbackHandler?.OnFlipEdge(iT, iTopo);
+#endif
+        int[] v = triangles[iT].vertices; v[0] = v4; v[1] = v1; v[2] = v3;
+        v = triangles[iT].neighbors; v[0] = n3; v[1] = iTopo; v[2] = n4;
+        v = triangles[iTopo].vertices; v[0] = v2; v[1] = v3; v[2] = v1;
+        v = triangles[iTopo].neighbors; v[0] = n2; v[1] = iT; v[2] = n1;
         ChangeNeighbor(n1, iT, iTopo); ChangeNeighbor(n4, iTopo, iT);
         if (!IsFinalized()) { SetAdjancentTriangle(v4, iT); SetAdjancentTriangle(v2, iTopo); }
     }
@@ -366,13 +480,16 @@ public class CDT
     {
         nTargetVerts = 3; superGeomType = SuperGeometryType.SuperTriangle;
         Vector2 center = (box.min + box.max) / 2;
-        double r = Vector2.Distance(box.max, box.min) / 2;
-        r = r > 0 ? r * 1.1 : 1e-6;
+        double r = Math.Max(box.max.X - box.min.X, box.max.Y - box.min.Y);
+		r = Math.Max(r * 2, 1);
         while (center.Y <= center.Y - r) r *= 2;
-        double R = r * 2, shiftX = R * Math.Sqrt(3) / 2;
+        double R = r * 2, shiftX = R * 0.8660254037844386;
         Vector2 posV1 = center - new Vector2(shiftX, r), posV2 = center + new Vector2(shiftX, -r), posV3 = center + new Vector2(0, R);
         AddNewVertex(posV1, 0); AddNewVertex(posV2, 0); AddNewVertex(posV3, 0);
-        AddTriangle(new() { vertices = new[] { 0, 1, 2 }, neighbors = new[] { noNeighbor, noNeighbor, noNeighbor } });
+#if CDT_ENABLE_CALLBACK_HANDLER
+        callbackHandler?.OnAddSuperTriangle();
+#endif
+        AddTriangle(new() { vertices = [0, 1, 2], neighbors = [noNeighbor, noNeighbor, noNeighbor] });
         if (vertexInsertionOrder != VertexInsertionOrder.Auto) nearPtLocator = new(vertices);
     }
     void AddNewVertex(Vector2 pos, int iT) { vertices.Add(pos); vertTris.Add(iT); }
@@ -383,8 +500,11 @@ public class CDT
     }
     void InsertVertex(int iVert, int walkStart)
     {
+#if CDT_ENABLE_CALLBACK_HANDLER
+        callbackHandler?.OnAddVertexStart(iVert, ICallbackHandler.AddVertexType.UserInput);
+#endif
         int[] trisAt = WalkingSearchTriangleAt(iVert, walkStart);
-        Stack<int> triStack = trisAt[1] == noNeighbor ? InsertVertexInsideTriangle(iVert, trisAt[0]) : InsertVertexOnEdge(iVert, trisAt[0], trisAt[1]);
+        Stack<int> triStack = trisAt[1] == noNeighbor ? InsertVertexInsideTriangle(iVert, trisAt[0]) : InsertVertexOnEdge(iVert, trisAt[0], trisAt[1], true);
         EnsureDelaunayByEdgeFlips(iVert, triStack);
     }
     void EnsureDelaunayByEdgeFlips(int iV1, Stack<int> triStack)
@@ -425,6 +545,9 @@ public class CDT
     /// <remarks>in-out state (@param remaining @param tppIterations) is shared between different runs for performance gains (reducing memory allocations)</remarks>
     void InsertEdge(Edge edge, Edge originalEdge, List<Edge> remaining, List<TriangulatePseudoPolygonTask> tppIterations)
     {
+#if CDT_ENABLE_CALLBACK_HANDLER
+        callbackHandler?.OnAddEdgeStart(edge);
+#endif
         remaining.Clear(); remaining.Add(edge);
         while (remaining.Count > 0)
         {
@@ -504,11 +627,13 @@ public class CDT
         Debug.Assert(intersected.Count > 0);
         if (vertTris[iA] == intersected[0]) PivotVertexTriangleCW(iA);
         if (vertTris[iB] == intersected[^1]) PivotVertexTriangleCW(iB);
-        foreach (var i in intersected) MakeDummy(i);
         polyR.Reverse();
-        int iTL = AddTriangle(), iTR = AddTriangle();
-        TriangulatePseudoPolygon(polyL, outerTris, iTL, iTR, tppIterations);
-        TriangulatePseudoPolygon(polyR, outerTris, iTR, iTL, tppIterations);
+        Debug.Assert(intersected.Count >= 2);
+        int iTL = intersected[^1], iTR = intersected[^2];
+        intersected.RemoveRange(intersected.Count - 2, 2);
+        TriangulatePseudoPolygon(polyL, outerTris, iTL, iTR, intersected, tppIterations);
+        TriangulatePseudoPolygon(polyR, outerTris, iTR, iTL, intersected, tppIterations);
+        Debug.Assert(intersected.Count == 0);
         if (iB != edge.iV2)
         {
             Edge edgePart = new(iA, iB); FixEdge(edgePart, originalEdge);
@@ -525,6 +650,9 @@ public class CDT
     /// <remarks>in-out state (@param remaining @param reintroduce) is shared between different runs for performance gains (reducing memory allocations)</remarks>
     void ConformToEdge(Edge edge, List<Edge> originals, ushort overlaps, List<ConformToEdgeTask> remaining)
     {
+#if CDT_ENABLE_CALLBACK_HANDLER
+        callbackHandler?.OnAddEdgeStart(edge);
+#endif
         remaining.Clear(); remaining.Add(new(edge, originals, overlaps));
         while (remaining.Count > 0)
         {
@@ -598,6 +726,9 @@ public class CDT
         if (iB != edge.iV2) remaining.Add(new(new(iB, edge.iV2), originals, overlaps));
         int iMid = vertices.Count; Vector2 start = vertices[iA], end = vertices[iB];
         AddNewVertex((start + end) / 2, noNeighbor);
+#if CDT_ENABLE_CALLBACK_HANDLER
+        callbackHandler?.OnAddVertexStart(iMid, ICallbackHandler.AddVertexType.FixedEdgeMidpoint);
+#endif
         List<Edge> flippedFixedEdges = InsertVertex_FlipFixedEdges(iMid);
         remaining.Add(new(new(iMid, iB), originals, overlaps));
         remaining.Add(new(new(iA, iMid), originals, overlaps));
@@ -664,11 +795,17 @@ public class CDT
     Stack<int> InsertVertexInsideTriangle(int v, int iT)
     {
         int iNewT1 = AddTriangle(), iNewT2 = AddTriangle();
+#if CDT_ENABLE_CALLBACK_HANDLER
+        callbackHandler?.OnInsertVertexInsideTriangle(iT, iNewT1, iNewT2);
+#endif
         Triangle t = triangles[iT];
         int[] vv = t.vertices, nn = t.neighbors;
-        triangles[iNewT1] = new() { vertices = new[] { vv[1], vv[2], v }, neighbors = new[] { nn[1], iNewT2, iT } };
-        triangles[iNewT2] = new() { vertices = new[] { vv[2], vv[0], v }, neighbors = new[] { nn[2], iT, iNewT1 } };
-        triangles[iT] = new() { vertices = new[] { vv[0], vv[1], v }, neighbors = new[] { nn[0], iNewT1, iNewT2 } };
+        int[] array = triangles[iNewT1].vertices; array[0] = vv[1]; array[1] = vv[2]; array[2] = v;
+        array = triangles[iNewT1].neighbors; array[0] = nn[1]; array[1] = iNewT2; array[2] = iT;
+        array = triangles[iNewT2].vertices; array[0] = vv[2]; array[1] = vv[0]; array[2] = v;
+        array = triangles[iNewT2].neighbors; array[0] = nn[2]; array[1] = iT; array[2] = iNewT1;
+        array = triangles[iT].vertices; array[0] = vv[0]; array[1] = vv[1]; array[2] = v;
+        array = triangles[iT].neighbors; array[0] = nn[0]; array[1] = iNewT1; array[2] = iNewT2;
         SetAdjancentTriangle(v, iT); SetAdjancentTriangle(vv[2], iNewT1);
         ChangeNeighbor(nn[1], iT, iNewT1); ChangeNeighbor(nn[2], iT, iNewT2);
         Stack<int> newTriangles = new(); newTriangles.Push(iT); newTriangles.Push(iNewT1); newTriangles.Push(iNewT2);
@@ -687,16 +824,28 @@ public class CDT
     *                   \|/
     *   T2 (bottom)      v3
     */
-    Stack<int> InsertVertexOnEdge(int v, int iT1, int iT2)
+    Stack<int> InsertVertexOnEdge(int v, int iT1, int iT2, bool doHandleFixedSplitEdge = false)
     {
+#if CDT_ENABLE_CALLBACK_HANDLER
+        callbackHandler?.OnInsertVertexOnEdge(iT1, iT2, iNewT1, iNewT2);
+#endif
         int iTnew1 = AddTriangle(), iTnew2 = AddTriangle();
         Triangle t1 = triangles[iT1], t2 = triangles[iT2];
         int i = Triangle.OpposedVertexIndex(t1.neighbors, iT2), v1 = t1.vertices[i], v2 = t1.vertices[Triangle.CCW(i)], n1 = t1.neighbors[i], n4 = t1.neighbors[Triangle.CW(i)];
         i = Triangle.OpposedVertexIndex(t2.neighbors, iT1); int v3 = t2.vertices[i], v4 = t2.vertices[Triangle.CCW(i)], n3 = t2.neighbors[i], n2 = t2.neighbors[Triangle.CW(i)];
-        triangles[iT1] = new() { vertices = new[] { v, v1, v2 }, neighbors = new[] { iTnew1, n1, iT2 } };
-        triangles[iT2] = new() { vertices = new[] { v, v2, v3 }, neighbors = new[] { iT1, n2, iTnew2 } };
-        triangles[iTnew1] = new() { vertices = new[] { v, v4, v1 }, neighbors = new[] { iTnew2, n4, iT1 } };
-        triangles[iTnew2] = new() { vertices = new[] { v, v3, v4 }, neighbors = new[] { iT2, n3, iTnew1 } };
+        int[] array = triangles[iT1].vertices; array[0] = v; array[1] = v1; array[2] = v2;
+        array = triangles[iT1].neighbors; array[0] = iTnew1; array[1] = n1; array[2] = iT2;
+        array = triangles[iT2].vertices; array[0] = v; array[1] = v2; array[2] = v3;
+        array = triangles[iT2].neighbors; array[0] = iT1; array[1] = n2; array[2] = iTnew2;
+        array = triangles[iTnew1].vertices; array[0] = v; array[1] = v4; array[2] = v1;
+        array = triangles[iTnew1].neighbors; array[0] = iTnew2; array[1] = n4; array[2] = iT1;
+        array = triangles[iTnew2].vertices; array[0] = v; array[1] = v3; array[2] = v4;
+        array = triangles[iTnew2].neighbors; array[0] = iT2; array[1] = n3; array[2] = iTnew1;
+        if (doHandleFixedSplitEdge)
+        {
+            Edge sharedEdge = new(v2, v4);
+            if (fixedEdges.Contains(sharedEdge)) SplitFixedEdge(sharedEdge, v);
+        }
         SetAdjancentTriangle(v, iT1); SetAdjancentTriangle(v4, iTnew1);
         ChangeNeighbor(n4, iT1, iTnew1); ChangeNeighbor(n3, iT2, iTnew2);
         Stack<int> newTriangles = new();
@@ -705,7 +854,7 @@ public class CDT
     }
     int[] TrianglesAt(Vector2 pos)
     {
-        int[] out_ = new int[] { noNeighbor, noNeighbor };
+        int[] out_ = [noNeighbor, noNeighbor];
         for (int i = 0; i < triangles.Count; i++)
         {
             Triangle t = triangles[i]; Vector2 v1 = vertices[t.vertices[0]], v2 = vertices[t.vertices[1]], v3 = vertices[t.vertices[2]];
@@ -737,7 +886,7 @@ public class CDT
     }
     int[] WalkingSearchTriangleAt(int iV, int startVertex)
     {
-        int[] out_ = new int[] { noNeighbor, noNeighbor };
+        int[] out_ = [noNeighbor, noNeighbor];
         Vector2 v = vertices[iV];
         int iT = WalkTriangles(startVertex, v);
         Triangle t = triangles[iT];
@@ -974,20 +1123,26 @@ public class CDT
     {
         Debug.Assert(iT != noNeighbor); triangles[iT].neighbors[Triangle.EdgeNeighborIndex(triangles[iT].vertices, iVedge1, iVedge2)] = newNeighbor;
     }
-    void TriangulatePseudoPolygon(List<int> poly, Dictionary<Edge, int> outerTris, int iT, int iN, List<TriangulatePseudoPolygonTask> iterations)
+    void TriangulatePseudoPolygon(List<int> poly, Dictionary<Edge, int> outerTris, int iT, int iN, List<int> trianglesToReuse, List<TriangulatePseudoPolygonTask> iterations)
     {
         Debug.Assert(poly.Count > 2);
         iterations.Clear();
         iterations.Add(new(0, poly.Count - 1, iT, iN, 0));
-        while (iterations.Count > 0) TriangulatePseudoPolygonIteration(poly, outerTris, iterations);
+        while (iterations.Count > 0) TriangulatePseudoPolygonIteration(poly, outerTris, trianglesToReuse, iterations);
     }
-    void TriangulatePseudoPolygonIteration(List<int> poly, Dictionary<Edge, int> outerTris, List<TriangulatePseudoPolygonTask> iterations)
+    void TriangulatePseudoPolygonIteration(List<int> poly, Dictionary<Edge, int> outerTris, List<int> trianglesToReuse, List<TriangulatePseudoPolygonTask> iterations)
     {
         Debug.Assert(iterations.Count > 0);
         (int iA, int iB, int iT, int iParent, int iInParent) = iterations[^1]; iterations.RemoveAt(iterations.Count - 1);
         Debug.Assert(iB - iA > 1 && iT != noNeighbor && iParent != noNeighbor);
         int iC = FindDelaunayPoint(poly, iA, iB), a = poly[iA], b = poly[iB], c = poly[iC];
-        if (iB - iC > 1) { int iNext = AddTriangle(); iterations.Add(new(iC, iB, iNext, iT, 1)); }
+        if (iB - iC > 1)
+        {
+            Debug.Assert(trianglesToReuse.Count > 0);
+            int iNext = trianglesToReuse[^1];
+            trianglesToReuse.RemoveAt(trianglesToReuse.Count - 1);
+            iterations.Add(new(iC, iB, iNext, iT, 1));
+        }
         else
         {
             Edge outerEdge = new(b, c); int outerTri = outerTris[outerEdge];
@@ -999,7 +1154,13 @@ public class CDT
             }
             else outerTris[outerEdge] = iT;
         }
-        if (iC - iA > 1) { int iNext = AddTriangle(); iterations.Add(new(iA, iC, iNext, iT, 2)); }
+        if (iC - iA > 1)
+        {
+            Debug.Assert(trianglesToReuse.Count > 0);
+            int iNext = trianglesToReuse[^1];
+            trianglesToReuse.RemoveAt(trianglesToReuse.Count - 1);
+            iterations.Add(new(iA, iC, iNext, iT, 2));
+        }
         else
         {
             Edge outerEdge = new(c, a); int outerTri = outerTris[outerEdge];
@@ -1029,26 +1190,13 @@ public class CDT
         }
         Debug.Assert(out_ > iA && out_ < iB); return out_;
     }
-    int AddTriangle(Triangle t)
-    {
-        if (dummyTris.Count == 0) { triangles.Add(t); return triangles.Count - 1; }
-        int nxtDummy = dummyTris[^1];
-        dummyTris.RemoveAt(dummyTris.Count - 1); triangles[nxtDummy] = t; return nxtDummy;
-    }
-    int AddTriangle()
-    {
-        if (dummyTris.Count == 0)
-        {
-            Triangle dummy = new() { vertices = new[] { noNeighbor, noNeighbor, noNeighbor }, neighbors = new[] { noNeighbor, noNeighbor, noNeighbor } };
-            triangles.Add(dummy); return triangles.Count - 1;
-        }
-        int nxtDummy = dummyTris[^1]; dummyTris.RemoveAt(dummyTris.Count - 1); return nxtDummy;
-    }
+    int AddTriangle(Triangle t) { triangles.Add(t); return triangles.Count - 1; }
+    int AddTriangle() => AddTriangle(new());
     /// <summary>Remove super-triangle (if used) and triangles with specified indices. Adjust internal triangulation state accordingly.</summary>
     /// <param name="removedTriangles">indices of triangles to remove</param>
     void FinalizeTriangulation(HashSet<int> removedTriangles)
     {
-        EraseDummies(); vertTris.Clear();
+        vertTris.Clear();
         if (superGeomType == SuperGeometryType.SuperTriangle)
         {
             vertices.RemoveRange(0, 3);
@@ -1118,6 +1266,9 @@ public class CDT
     {
         int isplitVert = vertices.Count;
         AddNewVertex(splitVert, noNeighbor);
+#if CDT_ENABLE_CALLBACK_HANDLER
+        callbackHandler?.OnAddVertexStart(isplitVert, ICallbackHandler.AddVertexType.FixedEdgesIntersection);
+#endif
         Stack<int> triStack = InsertVertexOnEdge(isplitVert, iT, iTopo);
         TryAddVertexToLocator(isplitVert);
         EnsureDelaunayByEdgeFlips(isplitVert, triStack);
@@ -1133,30 +1284,6 @@ public class CDT
     {
         int iSplitVert = AddSplitEdgeVertex(splitVert, iT, iTopo);
         SplitFixedEdge(edge, iSplitVert); return iSplitVert;
-    }
-    /// <summary>Flag triangle as dummy</summary>
-    /// <param name="iT">index of a triangle to flag</param>
-    /// <remarks>Advanced method for manually modifying the triangulation from outside. Please call it when you know what you are doing.</remarks>
-    void MakeDummy(int iT) => dummyTris.Add(iT);
-    /// <summary>Erase all dummy triangles</summary>
-    /// <remarks>Advanced method for manually modifying the triangulation from outside. Please call it when you know what you are doing.</remarks>
-    void EraseDummies()
-    {
-        if (dummyTris.Count == 0) return;
-        HashSet<int> dummySet = new(dummyTris);
-        Dictionary<int, int> triIndMap = new() { [noNeighbor] = noNeighbor };
-        for (int i = 0, itNew = 0; i < triangles.Count; i++)
-        {
-            if (dummySet.Contains(i)) continue;
-            triIndMap[i] = itNew;
-            triangles[itNew] = triangles[i];
-            itNew++;
-        }
-        triangles.RemoveRange(dummySet.Count, triangles.Count - dummySet.Count);
-        for (int i = 0; i < vertTris.Count; i++) vertTris[i] = triIndMap[vertTris[i]];
-        for (int t = 0; t < triangles.Count; t++) for (int i = 0; i < 3; i++)
-                triangles[t].neighbors[i] = triIndMap[triangles[t].neighbors[i]];
-        dummyTris.Clear();
     }
     /// <summary>Depth-peel a layer in triangulation, used when calculating triangle
     /// depths<br/>
@@ -1194,7 +1321,13 @@ public class CDT
     }
     void InsertVertices_AsProvided(int superGeomVertCount)
     {
-        for (int iV = superGeomVertCount; iV < vertices.Count; iV++) InsertVertex(iV);
+        for (int iV = superGeomVertCount; iV < vertices.Count; iV++)
+        {
+#if CDT_ENABLE_CALLBACK_HANDLER
+            if (callbackHandler != null && callbackHandler.IsAbortCalculation()) return;
+#endif
+            InsertVertex(iV);
+        }
     }
     void InsertVertices_Randomized(int superGeomVertCount)
     {
@@ -1207,9 +1340,15 @@ public class CDT
         List<int> ii = new(vertexCount);
         for (int i = 0; i < vertexCount; i++) ii.Add(i + superGeomVertCount);
         RandomShuffle(ii);
-        for (int it = 0; it < ii.Count; it++) InsertVertex(ii[it]);
+        for (int it = 0; it < ii.Count; it++)
+        {
+#if CDT_ENABLE_CALLBACK_HANDLER
+            if (callbackHandler != null && callbackHandler.IsAbortCalculation()) return;
+#endif
+            InsertVertex(ii[it]);
+        }
     }
-    void InsertVertices_KDTreeBFS(int superGeomVertCount, Vector2 boxMin, Vector2 boxMax)
+    void InsertVertices_KDTreeBFS(int superGeomVertCount, Box box)
     {
         static int MaxQueueLengthBSKDTree(int vertexCount)
         {
@@ -1223,34 +1362,37 @@ public class CDT
         List<int> ii = new(vertexCount);
         for (int i = 0; i < vertexCount; i++) ii.Add(i + superGeomVertCount);
         Queue<(int, int, Vector2, Vector2, int)> queue = new(MaxQueueLengthBSKDTree(vertexCount));
-        queue.Enqueue((0, ii.Count, boxMin, boxMax, 0));
+        queue.Enqueue((0, ii.Count, box.min, box.max, 0));
         Vector2 newBoxMin, newBoxMax; int first, last, parent, mid;
         while (queue.Count > 0)
         {
-            (first, last, boxMin, boxMax, parent) = queue.Dequeue();
+#if CDT_ENABLE_CALLBACK_HANDLER
+            if (callbackHandler != null && callbackHandler.IsAbortCalculation()) return;
+#endif
+            (first, last, box.min, box.max, parent) = queue.Dequeue();
             Debug.Assert(first != last);
             int len = last - first;
             if (len == 1) { InsertVertex(ii[first], parent); continue; }
             int midIt = first + len / 2;
-            if (boxMax.X - boxMin.X >= boxMax.Y - boxMin.Y)
+            if (box.max.X - box.min.X >= box.max.Y - box.min.Y)
             {
                 Triangle.NthElement(ii, first, midIt, last, (v1, v2) => vertices[v1].X.CompareTo(vertices[v2].X));
                 mid = ii[midIt];
                 double split = vertices[mid].X;
-                newBoxMin = new(split, boxMin.Y);
-                newBoxMax = new(split, boxMax.Y);
+                newBoxMin = new(split, box.min.Y);
+                newBoxMax = new(split, box.max.Y);
             }
             else
             {
                 Triangle.NthElement(ii, first, midIt, last, (v1, v2) => vertices[v1].Y.CompareTo(vertices[v2].Y));
                 mid = ii[midIt];
                 double split = vertices[mid].Y;
-                newBoxMin = new(boxMin.X, split);
-                newBoxMax = new(boxMax.X, split);
+                newBoxMin = new(box.min.X, split);
+                newBoxMax = new(box.max.X, split);
             }
             InsertVertex(mid, parent);
-            if (first != midIt) queue.Enqueue((first, midIt, boxMin, newBoxMax, mid));
-            if (midIt + 1 != last) queue.Enqueue((midIt + 1, last, newBoxMin, boxMax, mid));
+            if (first != midIt) queue.Enqueue((first, midIt, box.min, newBoxMax, mid));
+            if (midIt + 1 != last) queue.Enqueue((midIt + 1, last, newBoxMin, box.max, mid));
         }
     }
     (int, int) EdgeTriangles(int a, int b)
@@ -1264,8 +1406,8 @@ public class CDT
             Debug.Assert(iTNext != noNeighbor);
             if (iV == b) return (iT, iTNext);
             iT = iTNext;
-        } while (iT!=triStart);
-        return (invalidIndex, invalidIndex);
+        } while (iT != triStart);
+        return (noNeighbor, noNeighbor);
     }
     bool HasEdge(int a, int b) => EdgeTriangles(a, b).Item1 != invalidIndex;
     void SetAdjancentTriangle(int v, int t)
@@ -1282,7 +1424,6 @@ public class CDT
     }
     void TryAddVertexToLocator(int v) { if (nearPtLocator.Size == 0) nearPtLocator.Insert(v, vertices); }
     void TryInitNearestPointLocator() { if (vertices.Count == 0 && nearPtLocator.Size == 0) nearPtLocator = new(vertices); }
-    List<int> dummyTris = new();
     KDTree nearPtLocator = new();
     int nTargetVerts;
     public SuperGeometryType superGeomType;
@@ -1290,4 +1431,7 @@ public class CDT
     IntersectingConstraintEdges intersectingEdgesStrategy;
     double minDistToConstraintEdge;
     List<int> vertTris = new();
+    ICallbackHandler callbackHandler;
+#if CDT_ENABLE_CALLBACK_HANDLER
+#endif
 }

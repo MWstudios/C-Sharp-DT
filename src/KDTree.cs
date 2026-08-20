@@ -1,4 +1,5 @@
-﻿using System.Collections.Generic;
+﻿using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 
 namespace CDT;
@@ -66,7 +67,7 @@ public class KDTree
     public (Vector2, int) Nearest(Vector2 point, List<Vector2> points)
     {
         (Vector2, int) out_ = new(); double minDistSq = double.PositiveInfinity;
-        m_tasksStack.Push(new(m_root, m_min, m_max, m_rootDir, minDistSq));
+        m_tasksStack.Push(new(m_root, m_min, m_max, m_rootDir, DistanceSquaredToBox(point, m_min, m_max)));
         while (m_tasksStack.Count > 0)
         {
             NearestTask t = m_tasksStack.Pop();
@@ -82,7 +83,36 @@ public class KDTree
             }
             else
             {
-                CalcSplitInfo(t.min, t.max, t.dir, out double mid, out var newDir, out Vector2 newMin, out Vector2 newMax);
+                double mid = 0;
+                NodeSplitDirection newDir = NodeSplitDirection.X;
+                Vector2 newMin = t.min, newMax = t.max;
+                double dsqFarther = double.MaxValue;
+                switch (t.dir)
+                {
+                    case NodeSplitDirection.X:
+                        {
+                            mid = (t.min.X + t.max.X) / 2;
+                            newDir = NodeSplitDirection.Y;
+                            newMin.X = mid; newMax.X = mid;
+                            double dx = point.X - mid, dy = Math.Max(Math.Max(t.min.Y - point.Y, 0), point.Y - t.max.Y);
+                            dsqFarther = dx * dx + dy * dy;
+                            break;
+                        }
+                    case NodeSplitDirection.Y:
+                        {
+                            mid = (t.min.Y + t.max.Y) / 2;
+                            newDir = NodeSplitDirection.Y;
+                            newMin.Y = mid; newMax.Y = mid;
+                            double dx = Math.Max(Math.Max(t.min.X - point.X, 0), point.X - t.max.X), dy = point.Y - mid;
+                            dsqFarther = dx * dx + dy * dy;
+                            break;
+                        }
+                    default:
+                        break;
+                }
+
+
+                /*CalcSplitInfo(t.min, t.max, t.dir, out double mid, out var newDir, out Vector2 newMin, out Vector2 newMax);
                 double distToMid = t.dir == NodeSplitDirection.X ? point.X - mid : point.Y - mid,
                     toMidSq = distToMid * distToMid;
                 if (!WhichChild(point, mid, t.dir))
@@ -94,11 +124,22 @@ public class KDTree
                 {
                     m_tasksStack.Push(new(n.child0, t.min, newMax, newDir, toMidSq));
                     m_tasksStack.Push(new(n.child1, newMin, t.max, newDir, toMidSq));
+                }*/
+                if (IsAfterSplit(point, mid, t.dir))
+                {
+                    if (dsqFarther <= minDistSq) m_tasksStack.Push(new(n.child0, t.min, newMax, newDir, dsqFarther));
+                    m_tasksStack.Push(new(n.child1, newMin, t.max, newDir, t.distSq));
+                }
+                else
+                {
+                    if (dsqFarther <= minDistSq) m_tasksStack.Push(new(n.child1, newMin, t.max, newDir, dsqFarther));
+                    m_tasksStack.Push(new(n.child0, t.min, newMax, newDir, t.distSq));
                 }
             }
         }
         return out_;
     }
+    static bool IsAfterSplit(Vector2 point, double split, NodeSplitDirection dir) => dir == NodeSplitDirection.X ? point.X > split : point.Y > split;
     int AddNewNode() { m_nodes.Add(new()); return m_nodes.Count - 1; }
     bool WhichChild(Vector2 point, double split, NodeSplitDirection dir) =>
         dir == NodeSplitDirection.X ? point.X > split : point.Y > split;
@@ -127,17 +168,29 @@ public class KDTree
         {
             case NodeSplitDirection.X:
                 m_rootDir = NodeSplitDirection.Y;
-                if (point.Y < m_min.Y) m_nodes[newRoot].SetChildren(newLeaf, m_root);
-                else m_nodes[newRoot].SetChildren(m_root, newLeaf);
-                if (point.Y < m_min.Y) m_min.Y -= m_max.Y - m_min.Y;
-                else if (point.Y > m_max.Y) m_max.Y += m_max.Y - m_min.Y;
+                if (point.Y < m_min.Y)
+                {
+                    m_min.Y -= m_max.Y - m_min.Y;
+                    m_nodes[newRoot].SetChildren(newLeaf, m_root);
+                }
+                else
+                {
+                    m_max.Y += m_max.Y - m_min.Y;
+                    m_nodes[newRoot].SetChildren(m_root, newLeaf);
+                }
                 break;
             case NodeSplitDirection.Y:
                 m_rootDir = NodeSplitDirection.X;
-                if (point.X < m_min.X) m_nodes[newRoot].SetChildren(newLeaf, m_root);
-                else m_nodes[newRoot].SetChildren(m_root, newLeaf);
-                if (point.X < m_min.X) m_min.X -= m_max.X - m_min.X;
-                else if (point.X > m_max.X) m_max.X += m_max.X - m_min.X;
+                if (point.X < m_min.X)
+                {
+                    m_min.X -= m_max.X - m_min.X;
+                    m_nodes[newRoot].SetChildren(newLeaf, m_root);
+                }
+                else
+                {
+                    m_max.X += m_max.X - m_min.X;
+                    m_nodes[newRoot].SetChildren(m_root, newLeaf);
+                }
                 break;
             default:
                 break;
@@ -157,6 +210,12 @@ public class KDTree
         if (m_min.X == m_max.X) { m_min.X -= padding; m_max.X += padding; }
         if (m_min.Y == m_max.Y) { m_min.Y -= padding; m_max.Y += padding; }
         m_isRootBoxInitialized = true;
+    }
+    static double DistanceSquaredToBox(Vector2 p, Vector2 min, Vector2 max)
+    {
+        double dx = Math.Max(Math.Max(min.X - p.X, 0), p.X - max.X);
+        double dy = Math.Max(Math.Max(min.Y - p.Y, 0), p.Y - max.Y);
+        return dx * dx + dy * dy;
     }
     int m_root;
     List<Node> m_nodes = new();
